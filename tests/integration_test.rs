@@ -386,3 +386,37 @@ fn help_lists_commands() {
         assert!(s.contains(cmd));
     }
 }
+
+#[test]
+fn parses_real_sigmaos_overlay_stanza() {
+    // Arrange — exact stanza emitted by SigmaOS-ISO build_debian_live.sh
+    // and (now) SigmaOS-pkgs-deb build-keyring-deb.sh.
+    let text = "Types: deb\n\
+                URIs: https://aaryansinghchauhan09.github.io/SigmaOS-pkgs-deb\n\
+                Suites: trixie-sigmaos trixie-sigmaos-security\n\
+                Components: main\n\
+                Signed-By: /usr/share/keyrings/sigmaos-archive-keyring.gpg\n\n";
+
+    // Act
+    let stanzas = parse_sources_text("sigmaos-debian.sources", text).unwrap();
+
+    // Assert
+    assert_eq!(stanzas.len(), 1);
+    let s = &stanzas[0];
+    assert_eq!(s.suites, vec!["trixie-sigmaos", "trixie-sigmaos-security"]);
+    assert_eq!(s.components, vec!["main"]);
+    assert_eq!(
+        s.options["Signed-By"],
+        "/usr/share/keyrings/sigmaos-archive-keyring.gpg"
+    );
+    assert!(validate_stanza("sigmaos-debian.sources", s).is_ok());
+    // And the keyring deb's legacy .list form parses to the same shape.
+    let list_text = "deb [signed-by=/usr/share/keyrings/sigmaos-archive-keyring.gpg] \
+                     https://x trixie-sigmaos main\n";
+    let legacy = parse_sources_text("sigmaos-debian.list", list_text).unwrap();
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(
+        legacy[0].options["signed-by"],
+        "/usr/share/keyrings/sigmaos-archive-keyring.gpg"
+    );
+}
