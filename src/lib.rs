@@ -1,445 +1,474 @@
-//! SigmaOS-mintsources — Mint-inspired software source management: deb822 .sources parse/validate, mirror selection, and source list lifecycle; no package operations
+//! SigmaOS-mintsources — software source management for SigmaOS.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Parses, validates, and edits Debian-style package source lists:
+//! deb822 `.sources` stanza files and legacy one-line-per-entry `.list`
+//! files. The store operates on an injectable directory (default
+//! `/etc/apt/sources.list.d`) so tests and live systems share one code
+//! path. It performs **no** package operations — it only manages source
+//! metadata.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// One deb822 stanza from a `.sources` file (or a legacy `.list` entry
+/// normalized into the same shape).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceStanza {
+    /// `deb`, `deb-src`, or both.
+    pub types: Vec<String>,
+    /// Mirror/base URIs.
+    pub uris: Vec<String>,
+    /// Suite/distribution names (e.g. `trixie`, `trixie-updates`).
+    pub suites: Vec<String>,
+    /// Component names (e.g. `main`, `contrib`, `non-free-firmware`).
+    pub components: Vec<String>,
+    /// Optional stanza fields preserved verbatim
+    /// (`Architectures`, `Trusted`, `Signed-By`, `Enabled`, ...).
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+}
+
+impl SourceStanza {
+    /// True when the stanza describes binary packages.
+    pub fn has_deb(&self) -> bool {
+        self.types.iter().any(|t| t == "deb")
+    }
+
+    /// True when the stanza describes source packages.
+    pub fn has_deb_src(&self) -> bool {
+        self.types.iter().any(|t| t == "deb-src")
+    }
+
+    /// Render the stanza back to deb822 text (sorted option keys for
+    /// deterministic output).
+    pub fn to_deb822(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("Types: {}\n", self.types.join(" ")));
+        out.push_str(&format!("URIs: {}\n", self.uris.join(" ")));
+        out.push_str(&format!("Suites: {}\n", self.suites.join(" ")));
+        if !self.components.is_empty() {
+            out.push_str(&format!("Components: {}\n", self.components.join(" ")));
+        }
+        for (k, v) in &self.options {
+            out.push_str(&format!("{k}: {v}\n"));
+        }
+        out.push('\n');
+        out
+    }
+
+    /// Render as a legacy `.list`-style line (one line per URI/suite pair).
+    pub fn to_list_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for uri in &self.uris {
+            for suite in &self.suites {
+                let types = self.types.join(" ");
+                let comps = self.components.join(" ");
+                let opts = self
+                    .options
+                    .iter()
+                    .map(|(k, v)| format!("[{k}={v}]"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let opt_part = if opts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {opts}")
+                };
+                lines.push(format!("{types}{opt_part} {uri} {suite} {comps}"));
+            }
+        }
+        lines
+    }
+}
+
+/// Where a stanza came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourcedStanza {
+    /// File name inside the store directory.
+    pub file: String,
+    /// Stanza index within the file (0-based).
+    pub index: usize,
+    /// The stanza itself.
+    pub stanza: SourceStanza,
+}
+
+/// Errors raised while parsing or editing source lists.
 #[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
+pub enum SourcesError {
+    /// Filesystem failure.
+    #[error("io error on '{0}': {1}")]
+    Io(String, String),
+    /// A `.sources`/`.list` file could not be parsed.
+    #[error("parse error in '{0}': {1}")]
+    Parse(String, String),
+    /// A stanza failed validation.
+    #[error("invalid stanza in '{file}': {reason}")]
+    InvalidStanza {
+        /// File containing the bad stanza.
+        file: String,
+        /// Human-readable reason.
+        reason: String,
     },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+    /// No stanza matched a removal request.
+    #[error("no source stanza matched '{0}'")]
+    NoMatch(String),
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
+/// Parse one deb822 stanza block into a [`SourceStanza`].
 ///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
-}
+/// `raw` is the stanza text (comments and blank lines already stripped by
+/// the caller for `.sources` files; legacy lines are converted by
+/// [`parse_list_line`]).
+pub fn parse_deb822_stanza(raw: &str) -> Result<SourceStanza, String> {
+    let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut current: Option<String> = None;
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
         }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
+        if line.starts_with(' ') || line.starts_with('\t') {
+            // Continuation of the previous field.
+            let Some(key) = current.clone() else {
+                return Err("continuation line before any field".to_string());
+            };
+            let cont = line.trim();
+            fields.entry(key).or_default().push(cont.to_string());
+            continue;
         }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
+        let Some((key, value)) = line.split_once(':') else {
+            return Err(format!("malformed line (missing colon): {line:?}"));
+        };
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            return Err("empty field name".to_string());
+        }
+        current = Some(key.clone());
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            fields.entry(key).or_default().push(value);
+        } else {
+            fields.entry(key).or_default();
+        }
     }
 
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
+    let take_list = |name: &str| -> Vec<String> {
+        fields
+            .get(name)
+            .map(|v| {
+                v.iter()
+                    .flat_map(|s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let types = take_list("Types");
+    let uris = take_list("URIs");
+    let suites = take_list("Suites");
+    let components = take_list("Components");
+
+    let mut options = BTreeMap::new();
+    for (k, v) in &fields {
+        let lk = k.to_ascii_lowercase();
+        if matches!(lk.as_str(), "types" | "uris" | "suites" | "components") {
+            continue;
+        }
+        options.insert(k.clone(), v.join(" "));
     }
 
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
+    Ok(SourceStanza {
+        types,
+        uris,
+        suites,
+        components,
+        options,
+    })
+}
+
+/// Parse a legacy `.list` line like
+/// `deb [arch=amd64 signed-by=/path] http://x trixie main contrib`.
+pub fn parse_list_line(line: &str) -> Result<SourceStanza, String> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return Err("empty or comment line".to_string());
+    }
+    let mut types = Vec::new();
+    let mut options = BTreeMap::new();
+    let mut rest = line;
+
+    // Leading type tokens.
+    loop {
+        let mut it = rest.splitn(2, char::is_whitespace);
+        let tok = it.next().unwrap_or("");
+        if tok == "deb" || tok == "deb-src" {
+            types.push(tok.to_string());
+            rest = it.next().unwrap_or("").trim_start();
+        } else {
+            break;
+        }
+    }
+    if types.is_empty() {
+        return Err(format!("no deb/deb-src type token in {line:?}"));
     }
 
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
+    // Optional [key=value ...] block.
+    if let Some(stripped) = rest.strip_prefix('[') {
+        let Some(end) = stripped.find(']') else {
+            return Err("unterminated [options] block".to_string());
+        };
+        for pair in stripped[..end].split_whitespace() {
+            let Some((k, v)) = pair.split_once('=') else {
+                return Err(format!("bad option {pair:?} (expected key=value)"));
+            };
+            options.insert(k.to_string(), v.to_string());
+        }
+        rest = stripped[end + 1..].trim_start();
     }
 
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
+    let mut parts = rest.split_whitespace();
+    let uri = parts.next().ok_or("missing URI")?.to_string();
+    let suite = parts.next().ok_or("missing suite")?.to_string();
+    let components: Vec<String> = parts.map(str::to_string).collect();
 
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
+    Ok(SourceStanza {
+        types,
+        uris: vec![uri],
+        suites: vec![suite],
+        components,
+        options,
+    })
+}
+
+/// Split a `.sources` file into stanza texts, honoring comments and
+/// deb822 paragraph breaks.
+fn split_deb822_stanzas(text: &str) -> Vec<String> {
+    let mut stanzas = Vec::new();
+    let mut cur = String::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if !cur.trim().is_empty() {
+                stanzas.push(std::mem::take(&mut cur));
             }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
-                }
-            }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
+            continue;
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
+        if line.trim_start().starts_with('#') {
+            continue;
         }
-        Ok(order)
+        cur.push_str(line);
+        cur.push('\n');
     }
-
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
-            }
-        }
-        Ok(())
+    if !cur.trim().is_empty() {
+        stanzas.push(cur);
     }
+    stanzas
+}
 
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+/// Parse a `.sources` file (deb822) or `.list` file (legacy one-line).
+pub fn parse_sources_text(filename: &str, text: &str) -> Result<Vec<SourceStanza>, SourcesError> {
+    let is_list = filename.ends_with(".list");
+    let mut out = Vec::new();
+    if is_list {
+        for line in text.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            match parse_list_line(t) {
+                Ok(s) => out.push(s),
+                Err(e) => {
+                    return Err(SourcesError::Parse(filename.to_string(), e));
                 }
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+    } else {
+        for raw in split_deb822_stanzas(text) {
+            match parse_deb822_stanza(&raw) {
+                Ok(s) => out.push(s),
+                Err(e) => {
+                    return Err(SourcesError::Parse(filename.to_string(), e));
+                }
+            }
         }
     }
+    Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+/// Validate a stanza against deb822 source-list rules.
+pub fn validate_stanza(file: &str, s: &SourceStanza) -> Result<(), SourcesError> {
+    let bad = |reason: &str| SourcesError::InvalidStanza {
+        file: file.to_string(),
+        reason: reason.to_string(),
+    };
+    if s.types.is_empty() {
+        return Err(bad("missing Types field"));
     }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
+    for t in &s.types {
+        if t != "deb" && t != "deb-src" {
+            return Err(bad(&format!("unknown type '{t}' (expected deb|deb-src)")));
         }
     }
+    if s.uris.is_empty() {
+        return Err(bad("missing URIs field"));
+    }
+    for u in &s.uris {
+        let ok = u.starts_with("http://")
+            || u.starts_with("https://")
+            || u.starts_with("ftp://")
+            || u.starts_with("file://")
+            || u.starts_with("mirror://")
+            || u.starts_with("copy://");
+        if !ok {
+            return Err(bad(&format!("unsupported URI scheme in '{u}'")));
+        }
+    }
+    if s.suites.is_empty() {
+        return Err(bad("missing Suites field"));
+    }
+    for suite in &s.suites {
+        if suite.trim().is_empty() {
+            return Err(bad("empty suite name"));
+        }
+    }
+    // Flat repositories (suite ".") legitimately carry no components.
+    let flat = s.suites.iter().all(|x| x == ".");
+    if !flat && s.components.is_empty() {
+        return Err(bad("missing Components field"));
+    }
+    Ok(())
+}
 
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
+/// A directory of apt-style source files.
+pub struct SourcesStore {
+    dir: PathBuf,
+}
+
+impl SourcesStore {
+    /// Open (or create on write) a store rooted at `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// Store directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn read_file(&self, name: &str) -> Result<String, SourcesError> {
+        let p = self.dir.join(name);
+        fs::read_to_string(&p).map_err(|e| SourcesError::Io(p.display().to_string(), e.to_string()))
+    }
+
+    /// List `*.sources` and `*.list` files in the store.
+    pub fn files(&self) -> Result<Vec<String>, SourcesError> {
+        let rd = fs::read_dir(&self.dir)
+            .map_err(|e| SourcesError::Io(self.dir.display().to_string(), e.to_string()))?;
+        let mut names: Vec<String> = rd
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".sources") || n.ends_with(".list"))
+            .collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// Parse every source file; returns stanzas with provenance.
+    pub fn list(&self) -> Result<Vec<SourcedStanza>, SourcesError> {
+        let mut out = Vec::new();
+        for name in self.files()? {
+            let text = self.read_file(&name)?;
+            for (i, s) in parse_sources_text(&name, &text)?.into_iter().enumerate() {
+                out.push(SourcedStanza {
+                    file: name.clone(),
+                    index: i,
+                    stanza: s,
+                });
             }
-            Ok(())
         }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
+        Ok(out)
+    }
+
+    /// Validate every stanza in the store.
+    pub fn validate(&self) -> Result<Vec<SourcedStanza>, SourcesError> {
+        let all = self.list()?;
+        for s in &all {
+            validate_stanza(&s.file, &s.stanza)?;
         }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
+        Ok(all)
+    }
+
+    /// Append a stanza to `filename` (created if missing). Stanza is
+    /// validated before writing.
+    pub fn add(&self, filename: &str, stanza: &SourceStanza) -> Result<(), SourcesError> {
+        validate_stanza(filename, stanza)?;
+        fs::create_dir_all(&self.dir)
+            .map_err(|e| SourcesError::Io(self.dir.display().to_string(), e.to_string()))?;
+        let path = self.dir.join(filename);
+        let mut text = if path.exists() {
+            fs::read_to_string(&path)
+                .map_err(|e| SourcesError::Io(path.display().to_string(), e.to_string()))?
+        } else {
+            String::new()
+        };
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
         }
-        fn is_ready(&self) -> bool {
-            true
+        text.push_str(&stanza.to_deb822());
+        fs::write(&path, text)
+            .map_err(|e| SourcesError::Io(path.display().to_string(), e.to_string()))
+    }
+
+    /// Remove stanzas whose rendered first URI contains `needle`
+    /// (substring match on URI). Rewrites affected files; files left with
+    /// no stanzas are left in place (empty) for auditability.
+    pub fn remove(&self, needle: &str) -> Result<usize, SourcesError> {
+        let all = self.list()?;
+        let mut by_file: BTreeMap<String, Vec<SourcedStanza>> = BTreeMap::new();
+        for s in all {
+            by_file.entry(s.file.clone()).or_default().push(s);
         }
-    }
-
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+        let mut removed = 0usize;
+        for (name, stanzas) in by_file {
+            let mut file_removed = 0usize;
+            let keep: Vec<&SourceStanza> = stanzas
+                .iter()
+                .filter(|s| {
+                    let hit = s.stanza.uris.iter().any(|u| u.contains(needle));
+                    if hit {
+                        file_removed += 1;
+                    }
+                    !hit
+                })
+                .map(|s| &s.stanza)
+                .collect();
+            removed += file_removed;
+            if file_removed == 0 {
+                continue;
+            }
+            let is_list = name.ends_with(".list");
+            let mut text = String::new();
+            for s in &keep {
+                if is_list {
+                    for line in s.to_list_lines() {
+                        text.push_str(&line);
+                        text.push('\n');
+                    }
+                } else {
+                    text.push_str(&s.to_deb822());
+                }
+            }
+            let path = self.dir.join(&name);
+            fs::write(&path, text)
+                .map_err(|e| SourcesError::Io(path.display().to_string(), e.to_string()))?;
+        }
+        if removed == 0 {
+            return Err(SourcesError::NoMatch(needle.to_string()));
+        }
+        Ok(removed)
     }
 }

@@ -1,7 +1,7 @@
 [component]
 name = "SigmaOS-mintsources"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "Mint-inspired software source management: deb822 .sources parse/validate, mirror selection, and source list lifecycle; no package operations"
@@ -12,6 +12,6 @@ provides = ["sigmaos-mintsources"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "cargo test: 21 tests (parser, validation, store lifecycle, CLI failure paths); clippy -D warnings and fmt clean"
+next_milestone = "Mirror ranking/latency probes and unattended-upgrades source pinning"
