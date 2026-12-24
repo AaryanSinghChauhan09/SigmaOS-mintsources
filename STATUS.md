@@ -36,3 +36,16 @@ and edits them through an injectable store directory (default
 
 Mirror ranking with latency probes, `Enabled: no` toggling, and
 integration with SigmaOS-mintupdate's channel policy.
+
+<!-- sigmaos-whats-next:begin -->
+
+## What's next
+
+- **Declared maturity:** `Beta`
+- **Next milestone:** Mirror ranking/latency probes and unattended-upgrades source pinning
+- **Test evidence:** cargo test: 21 tests (parser, validation, store lifecycle, CLI failure paths); clippy -D warnings and fmt clean
+- Declared next milestone: Mirror ranking/latency probes and unattended-upgrades source pinning
+- Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
+- Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
+
+<!-- sigmaos-whats-next:end -->
