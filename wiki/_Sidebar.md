@@ -1,6 +1,7 @@
 ## SigmaOS-mintsources
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-mintsources — Development Plan
 - [MINTSOURCES_Wiki](MINTSOURCES_Wiki.md) — SigmaOS-mintsources Component Wiki
 - [Regression-matrix](Regression-matrix.md) — SigmaOS-mintsources — Regression Matrix
 - [SIGMAOS-MINTSOURCES_Wiki](SIGMAOS-MINTSOURCES_Wiki.md) — SigmaOS-SigmaOS-mintsources Component Wiki
